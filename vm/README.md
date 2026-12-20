@@ -36,7 +36,7 @@ docker run --rm --privileged \
   alpine:3.25 sh /kit/vm/build-iso.sh
 
 # 4. ディスクイメージの起動テスト
-python3 "$KIT/vm/vm-test.py" --workdir "$WORK" --accel kvm --vga std --boot-wait 25
+python3 "$KIT/vm/vm-test.py" --workdir "$WORK" --accel kvm --vga std
 
 # 5. ISO からの自動インストール + インストール済みシステムの起動テスト
 python3 "$KIT/vm/iso-test.py" --workdir "$WORK" --accel kvm --boot-wait 20 --install-timeout 180
@@ -45,7 +45,7 @@ python3 "$KIT/vm/iso-test.py" --workdir "$WORK" --accel kvm --boot-wait 20 --ins
 `/dev/kvm` が無い環境では `--accel tcg` と大きめの待ち時間を使ってください（非常に遅いです）。
 
 ```sh
-python3 "$KIT/vm/vm-test.py" --workdir "$WORK" --accel tcg --vga std --boot-wait 420 --key-delay 0.8 --settle 3
+python3 "$KIT/vm/vm-test.py" --workdir "$WORK" --accel tcg --vga std --ready-timeout 900 --key-delay 0.8 --settle 3
 python3 "$KIT/vm/iso-test.py" --workdir "$WORK" --accel tcg --boot-wait 90 --install-timeout 1500
 ```
 
@@ -116,7 +116,7 @@ QEMU に `-device sdhci-pci` + `sd-card`（`test-sd.img`）を接続して起動
 
 | 手順 | 操作 | 確認内容 |
 | --- | --- | --- |
-| 起動待ち 25 秒 | `screendump` | `01-booted.png`: 最大化 Leafpad、tint2、Mozc の「あ」アイコン（`ActiveByDefault=True`） |
+| 起動待ち（ポーリング） | PPM の `screendump` | 画面中央が白い Leafpad の本文領域で埋まるまで待つ（最大 `--ready-timeout` 秒、既定 75）。`01-booted.png`: 最大化 Leafpad、tint2、Mozc の「あ」アイコン（`ActiveByDefault=True`） |
 | そのまま `nihongo` | 1 文字ずつ `sendkey` | `02-mozc-preedit.png`: 「にほんご」の未確定文字列と候補 |
 | `Space` → `Return` → `no` → `Space` → `Return` | `sendkey` | `03-mozc-converting.png` 〜 `05-after-japanese.png`: 「日本語の」 |
 | `Ctrl+Alt+Space` → `pomera` | `sendkey ctrl-alt-spc` | `06-after-english.png`: 英数に切り替わり「日本語のpomera」 |

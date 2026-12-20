@@ -96,9 +96,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ steps.accel.outputs.accel }}" = "kvm" ]; then
-            python3 vm/vm-test.py --workdir "$WORK" --accel kvm --vga std --boot-wait 25
+            python3 vm/vm-test.py --workdir "$WORK" --accel kvm --vga std
           else
-            python3 vm/vm-test.py --workdir "$WORK" --accel tcg --vga std --boot-wait 420 --key-delay 0.8 --settle 3
+            python3 vm/vm-test.py --workdir "$WORK" --accel tcg --vga std --ready-timeout 900 --key-delay 0.8 --settle 3
           fi
 
       - name: Free disk space before ISO install test

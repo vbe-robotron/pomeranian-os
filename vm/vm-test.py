@@ -3,7 +3,8 @@
 
 使い方:
     python3 vm/vm-test.py [--workdir ~/VMs/pomeranian-os] [--accel kvm|tcg] [--vga std|virtio]
-KVM が無い環境では --accel tcg --boot-wait 420 --key-delay 0.8 --settle 3 のように指定する。
+起動待ちは固定時間ではなく、最大化された Leafpad の画面を PPM で検出するまでポーリングする。
+KVM が無い環境では --accel tcg --ready-timeout 900 --key-delay 0.8 --settle 3 のように指定する。
 結果 (workdir/artifacts/ 以下):
     01-booted.png, 02-mozc-preedit.png, 03-mozc-converting.png, 04-mozc-second.png,
     05-after-japanese.png, 06-after-english.png, 07-save-dialog.png, 08-save-path.png,
@@ -106,14 +107,8 @@ def type_text(q, text, delay):
         time.sleep(delay)
 
 
-def grab_ppm(q, name):
-    """スクリーンショットを PPM で取得し、(幅, 高さ, RGB バイト列) を返す。外部ライブラリ不要の自動検証用。"""
-    path = os.path.join(q.art, name)
-    if os.path.exists(path):
-        os.remove(path)
-    r = q.cmd("screendump", {"filename": path, "format": "ppm"})
-    if "error" in r:
-        raise RuntimeError("screendump(ppm) failed: %r" % r)
+def read_ppm(path):
+    """PPM (P6) を読み、(幅, 高さ, RGB バイト列) を返す。"""
     with open(path, "rb") as f:
         data = f.read()
     m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
@@ -124,6 +119,55 @@ def grab_ppm(q, name):
     if len(pixels) < w * h * 3:
         raise RuntimeError("PPM のピクセルデータが不足: " + path)
     return w, h, pixels
+
+
+def grab_ppm(q, name):
+    """スクリーンショットを PPM で取得し、(幅, 高さ, RGB バイト列) を返す。外部ライブラリ不要の自動検証用。"""
+    path = os.path.join(q.art, name)
+    if os.path.exists(path):
+        os.remove(path)
+    r = q.cmd("screendump", {"filename": path, "format": "ppm"})
+    if "error" in r:
+        raise RuntimeError("screendump(ppm) failed: %r" % r)
+    return read_ppm(path)
+
+
+def desktop_ready(img):
+    """最大化された Leafpad の白い本文領域が画面中央に広がっているか (起動完了の判定)。"""
+    w, h, px = img
+    x0, x1 = int(w * 0.30), int(w * 0.70)
+    y0, y1 = int(h * 0.25), int(h * 0.60)
+    stride = w * 3
+    total = 0
+    white = 0
+    for y in range(y0, y1, 4):
+        row = y * stride
+        for x in range(x0, x1, 4):
+            i = row + x * 3
+            if px[i] >= 248 and px[i + 1] >= 248 and px[i + 2] >= 248:
+                white += 1
+            total += 1
+    return total > 0 and white >= total * 0.97
+
+
+def wait_for_desktop(q, art, timeout):
+    """スクリーンショットをポーリングし、Leafpad が最大化表示されるまで待つ。"""
+    probe = os.path.join(art, "probe.ppm")
+    start = time.time()
+    deadline = start + timeout
+    while time.time() < deadline:
+        r = q.cmd("screendump", {"filename": probe, "format": "ppm"})
+        if "error" in r:
+            raise RuntimeError("screendump(ppm) failed: %r" % r)
+        if desktop_ready(read_ppm(probe)):
+            if os.path.exists(probe):
+                os.remove(probe)
+            print("   デスクトップ表示を確認 (%.1f 秒)" % (time.time() - start))
+            return True
+        time.sleep(1.0)
+    if os.path.exists(probe):
+        os.remove(probe)
+    raise TimeoutError("デスクトップが %.0f 秒以内に表示されませんでした" % timeout)
 
 
 def region_changed(a, b, box, threshold=40):
@@ -151,7 +195,7 @@ def main():
     ap.add_argument("--workdir", default=DEFAULT_WORKDIR, help="disk.raw / vmlinuz / initramfs / sd-test.img があるディレクトリ")
     ap.add_argument("--vga", default="std", help="QEMU の -vga (std または virtio)")
     ap.add_argument("--accel", choices=["kvm", "tcg"], default="kvm", help="KVM が使えない環境では tcg を指定")
-    ap.add_argument("--boot-wait", type=float, default=18.0, help="起動後の待ち秒数 (KVM の既定値)")
+    ap.add_argument("--ready-timeout", type=float, default=75.0, help="Leafpad が表示されるまでの最大待ち秒数")
     ap.add_argument("--key-delay", type=float, default=0.25, help="sendkey の間隔秒数")
     ap.add_argument("--settle", type=float, default=1.0, help="キー送信後の待ち秒数の倍率 (TCG では 2〜3 を推奨)")
     args = ap.parse_args()
@@ -208,8 +252,9 @@ def main():
     ppm = {}
     try:
         q = QMP(qmp_sock, art)
-        print("==> %s 秒待機 (ブート + 自動ログイン + Xorg 起動)" % args.boot_wait)
-        time.sleep(args.boot_wait)
+        print("==> ブート + 自動ログイン + Xorg 起動を待機 (最大 %s 秒)" % args.ready_timeout)
+        wait_for_desktop(q, art, args.ready_timeout)
+        time.sleep(1.5)
         q.shot("01-booted.png")
         ppm["01"] = grab_ppm(q, "verify-01.ppm")
 
