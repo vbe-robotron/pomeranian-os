@@ -82,7 +82,7 @@ jobs:
             -v "$GITHUB_WORKSPACE":/kit:ro \
             alpine:3.25 sh /kit/vm/build-image.sh 2>&1 | tee "$WORK/build-image.log"
 
-      - name: Boot in QEMU and test autologin / Xorg / Leafpad / Anthy / ACPI poweroff
+      - name: Boot in QEMU and test autologin / Xorg / Leafpad / Mozc / SD card save / ACPI poweroff
         run: |
           set -euo pipefail
           if [ "${{ steps.accel.outputs.accel }}" = "kvm" ]; then
