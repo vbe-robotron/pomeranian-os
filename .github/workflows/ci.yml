@@ -105,8 +105,9 @@ jobs:
         run: |
           set -euo pipefail
           df -h /
-          rm -rf "$WORK/rootfs" "$WORK/iso-stage" "$WORK/initramfs-live-tree" \
-            "$WORK/disk.raw" "$WORK/root.squashfs" "$WORK/artifacts/test-disk.raw"
+          # rootfs などは特権コンテナが root 所有で作るため、コンテナ内 (root) で削除する
+          docker run --rm -v "$WORK":/work alpine:3.25 sh -c \
+            'rm -rf /work/rootfs /work/iso-stage /work/initramfs-live-tree /work/disk.raw /work/root.squashfs /work/artifacts/test-disk.raw'
           df -h /
 
       - name: Install from ISO to disk and boot installed read-only system (QEMU)
