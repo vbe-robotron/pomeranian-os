@@ -1,0 +1,17 @@
+#!/sbin/openrc-run
+# shellcheck shell=sh disable=SC2034
+# ポメラニアンOS: 外部 SD カード自動マウントサービスの init スクリプト
+description="Pomeranian OS SD card automount (/media/sd)"
+
+command="/usr/local/sbin/pomera-sd-daemon"
+command_background="yes"
+pidfile="/run/pomera-sd.pid"
+
+depend() {
+	after udev
+}
+
+start_pre() {
+	mkdir -p /media/sd
+	chmod 0775 /media/sd
+}

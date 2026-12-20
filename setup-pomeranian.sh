@@ -8,6 +8,9 @@
 #  - fcitx5-gtk 単体では IM モジュールが入らない (fcitx5-gtk3 が必要)
 #  - Alpine の fcitx5-gtk は GTK2 モジュールを無効にしてビルドされているため、
 #    Leafpad (GTK2) は XIM 経由で fcitx5 につなぐ
+#  - fcitx5-mozc は Alpine 3.25 の公式リポジトリに無いため、edge/testing のビルド済み APK を
+#    SHA-256 固定で導入する (同じ APK を GitHub Release v0.2.0 にも添付)
+#  - 外部 SD カードは pomera-sd デーモン (OpenRC サービス) が /media/sd に自動マウントする
 set -eu
 
 WRITER_USER="${WRITER_USER:-writer}"
@@ -16,6 +19,13 @@ TIMEZONE="${TIMEZONE:-Asia/Tokyo}"
 WITH_LEAFPAD=0
 CONTAINER_TEST=0
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+
+# fcitx5-mozc (Alpine edge/testing, x86_64)。依存する fcitx5 / Qt6 は Alpine 3.25 のものが使える。
+MOZC_APK_VER="3.35.6354.102.20261214-r0"
+MOZC_APK_FILE="fcitx5-mozc-${MOZC_APK_VER}.apk"
+MOZC_APK_SHA256="05849b06fc77441fde8d6fead924a9b8a6fac3022fa9c8f234914bea38f2236f"
+MOZC_APK_URL="${POMERANIAN_MOZC_APK_URL:-https://github.com/vbe-robotron/pomeranian-os/releases/download/v0.2.0/${MOZC_APK_FILE}}"
+MOZC_APK_FALLBACK_URL="${POMERANIAN_MOZC_APK_FALLBACK_URL:-https://dl-cdn.alpinelinux.org/alpine/edge/testing/x86_64/${MOZC_APK_FILE}}"
 
 usage() {
 	cat <<'EOF'
@@ -32,6 +42,37 @@ EOF
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 log() { echo "==> $*"; }
+
+fetch_file() {
+	# fetch_file URL DEST
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsSL --connect-timeout 20 --max-time 600 --retry 2 "$1" -o "$2"
+	else
+		wget -T 30 -q -O "$2" "$1"
+	fi
+}
+
+install_mozc() {
+	log "Fcitx5-Mozc をインストール (ビルド済み APK を SHA-256 検証して導入)"
+	tmp=$(mktemp -d /tmp/pomera-mozc.XXXXXX)
+	ok=0
+	for url in "$MOZC_APK_URL" "$MOZC_APK_FALLBACK_URL"; do
+		if fetch_file "$url" "$tmp/$MOZC_APK_FILE" 2>/dev/null \
+			&& echo "$MOZC_APK_SHA256  $tmp/$MOZC_APK_FILE" | sha256sum -c - >/dev/null 2>&1; then
+			ok=1
+			break
+		fi
+		echo "WARNING: Mozc APK を取得できないかハッシュ不一致のため次の URL を試します: $url" >&2
+		rm -f "$tmp/$MOZC_APK_FILE"
+	done
+	if [ "$ok" != 1 ]; then
+		rm -rf "$tmp"
+		die "fcitx5-mozc の APK を取得できませんでした ($MOZC_APK_URL / $MOZC_APK_FALLBACK_URL)"
+	fi
+	# Alpine 3.25 の鍵で署名されていない edge の APK なので --allow-untrusted を使う (上で SHA-256 を検証済み)
+	apk add --allow-untrusted "$tmp/$MOZC_APK_FILE"
+	rm -rf "$tmp"
+}
 
 while getopts "u:p:t:lch" opt; do
 	case "$opt" in
@@ -71,7 +112,8 @@ apk add \
 	font-ipaex font-dejavu \
 	fcitx5 fcitx5-anthy fcitx5-gtk3 \
 	dbus-x11 agetty \
-	acpid tzdata
+	acpid tzdata blkid
+install_mozc
 
 # ---------------------------------------------------------------- user
 log "ユーザー $WRITER_USER を準備"
@@ -96,6 +138,16 @@ else
 	echo "WARNING: タイムゾーン $TIMEZONE が見つかりません。UTC のままにします" >&2
 fi
 
+# ---------------------------------------------------------------- SD card automount
+log "SD カード自動マウント (pomera-sd) をインストール"
+mkdir -p /usr/local/sbin /media/sd
+cp "$SCRIPT_DIR/files/pomera-sd-daemon" /usr/local/sbin/pomera-sd-daemon
+chmod 755 /usr/local/sbin/pomera-sd-daemon
+cp "$SCRIPT_DIR/files/pomera-sd.init" /etc/init.d/pomera-sd
+chmod 755 /etc/init.d/pomera-sd
+chown "$WRITER_USER:$WRITER_USER" /media/sd
+chmod 775 /media/sd
+
 # ---------------------------------------------------------------- leafpad (optional)
 if [ "$WITH_LEAFPAD" = 1 ]; then
 	log "Leafpad をビルドしてインストール"
@@ -103,12 +155,14 @@ if [ "$WITH_LEAFPAD" = 1 ]; then
 fi
 
 # ---------------------------------------------------------------- services
-log "サービスを登録 (dbus / acpid)"
+log "サービスを登録 (dbus / acpid / pomera-sd)"
 rc-update add dbus default >/dev/null 2>&1 || true
 rc-update add acpid default >/dev/null 2>&1 || true
+rc-update add pomera-sd default >/dev/null 2>&1 || true
 if [ "$CONTAINER_TEST" = 0 ]; then
 	rc-service dbus start >/dev/null 2>&1 || true
 	rc-service acpid start >/dev/null 2>&1 || true
+	rc-service pomera-sd start >/dev/null 2>&1 || true
 fi
 
 # ---------------------------------------------------------------- tty1 autologin
@@ -164,24 +218,34 @@ if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
 fi
 EOF
 
-# fcitx5: Anthy を登録したプロファイルを明示的に用意する
+# fcitx5: Mozc (既定) と Anthy (予備) を登録したプロファイルを明示的に用意する
 cat > "$HOME_DIR/.config/fcitx5/profile" <<'EOF'
 [Groups/0]
 Name=Default
 Default Layout=us
-DefaultIM=anthy
+DefaultIM=mozc
 
 [Groups/0/Items/0]
 Name=keyboard-us
 Layout=
 
 [Groups/0/Items/1]
+Name=mozc
+Layout=
+
+[Groups/0/Items/2]
 Name=anthy
 Layout=
 
 [GroupOrder]
 0=Default
 EOF
+
+# SD カードをファイルダイアログのサイドバーに「SDカード」として表示し、ホームからも辿れるようにする
+mkdir -p "$HOME_DIR/.config/gtk-3.0"
+printf 'file:///media/sd SDカード\n' > "$HOME_DIR/.gtk-bookmarks"
+printf 'file:///media/sd SDカード\n' > "$HOME_DIR/.config/gtk-3.0/bookmarks"
+ln -sfn /media/sd "$HOME_DIR/SDカード"
 
 # openbox の自動起動: 執筆に必要なものだけ
 {
@@ -226,8 +290,9 @@ cat <<EOF
 Xorg + Openbox + tint2 + $EDITOR_NAME が起動します。
 (PCManFM はインストール済みですが自動起動しません。必要なときだけ起動してください)
 
-  - 日本語入力: Ctrl+Space で Anthy の ON/OFF
+  - 日本語入力: Ctrl+Space で Mozc の ON/OFF (Space で変換、Return で確定。Anthy も予備として登録済み)
+  - SD カード: 挿すと /media/sd に自動マウント。エディタの保存ダイアログの「SDカード」または ~/SDカード から保存
   - 緊急時のコンソール: Ctrl+Alt+F2 (tty2 以降は通常のログイン画面のまま)
-  - 入力方式を GUI で設定したい場合: apk add fcitx5-configtool  (Qt6 を引き込むため大きい)
+  - 入力方式を GUI で設定したい場合: apk add fcitx5-configtool
   - 再起動: reboot
 EOF

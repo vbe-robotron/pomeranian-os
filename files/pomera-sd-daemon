@@ -1,0 +1,169 @@
+#!/bin/sh
+# ポメラニアンOS: 外部 SD カード / USB カードリーダー / USB メモリを
+# /media/sd に自動マウントし、抜かれたらアンマウントするデーモン。
+# OpenRC サービス pomera-sd から foreground で起動される。
+set -u
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+MOUNT_POINT=/media/sd
+STATE_FILE=/run/pomera-sd.device
+LOG=/var/log/pomera-sd.log
+WRITER_USER="${POMERA_WRITER_USER:-writer}"
+
+WRITER_UID=$(awk -F: -v u="$WRITER_USER" '$1 == u { print $3 }' /etc/passwd 2>/dev/null || true)
+WRITER_GID=$(awk -F: -v u="$WRITER_USER" '$1 == u { print $4 }' /etc/passwd 2>/dev/null || true)
+[ -n "${WRITER_UID:-}" ] || WRITER_UID=1000
+[ -n "${WRITER_GID:-}" ] || WRITER_GID=1000
+
+log() {
+	printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG" 2>/dev/null || true
+}
+
+is_mounted() {
+	awk -v m="$MOUNT_POINT" '$2 == m { found = 1 } END { exit !found }' /proc/mounts
+}
+
+# SD カード (mmcblk*) か、リムーバブルなディスク (USB カードリーダー・USB メモリ) かを判定する
+is_external() {
+	dev=$1
+	name=${dev##*/}
+	case "$name" in
+		mmcblk*) return 0 ;;
+		loop*|ram*|zram*|sr*|nbd*|dm-*|md*) return 1 ;;
+	esac
+	sysdir=$(readlink -f "/sys/class/block/$name" 2>/dev/null) || return 1
+	disk=$name
+	if [ -f "$sysdir/partition" ]; then
+		disk=$(basename "$(dirname "$sysdir")")
+	fi
+	removable=$(cat "/sys/block/$disk/removable" 2>/dev/null || echo 0)
+	[ "$removable" = "1" ]
+}
+
+mount_options_for() {
+	case "$1" in
+		vfat|msdos|fat)
+			echo "rw,uid=$WRITER_UID,gid=$WRITER_GID,umask=0002,iocharset=utf8,flush" ;;
+		exfat)
+			echo "rw,uid=$WRITER_UID,gid=$WRITER_GID,umask=0002,iocharset=utf8" ;;
+		ext2|ext3|ext4)
+			echo "rw" ;;
+		*)
+			return 1 ;;
+	esac
+}
+
+handle_add() {
+	dev=$1
+	fs_hint=${2:-}
+	is_external "$dev" || return 0
+	# udev イベント直後はデバイスノードや blkid の結果がわずかに遅れることがある
+	[ -b "$dev" ] || sleep 0.5
+	[ -b "$dev" ] || { log "skip: block device not found: $dev"; return 0; }
+
+	if is_mounted; then
+		cur=$(cat "$STATE_FILE" 2>/dev/null || true)
+		[ "$cur" = "$dev" ] && return 0
+		if [ -n "$cur" ] && [ ! -b "$cur" ]; then
+			handle_remove "$cur"
+		else
+			log "skip: $MOUNT_POINT is already mounted ($cur), ignoring $dev"
+			return 0
+		fi
+	fi
+
+	fs=$fs_hint
+	[ -n "$fs" ] || fs=$(blkid -o value -s TYPE "$dev" 2>/dev/null || true)
+	if [ -z "$fs" ]; then
+		sleep 1
+		fs=$(blkid -o value -s TYPE "$dev" 2>/dev/null || true)
+	fi
+	[ -n "$fs" ] || { log "skip: no filesystem on $dev"; return 0; }
+
+	opts=$(mount_options_for "$fs") || { log "skip: unsupported filesystem '$fs' on $dev"; return 0; }
+	label=$(blkid -o value -s LABEL "$dev" 2>/dev/null || true)
+
+	mkdir -p "$MOUNT_POINT"
+	if mount -t "$fs" -o "$opts" "$dev" "$MOUNT_POINT" 2>>"$LOG"; then
+		# ext 系はマウントポイント自体を writer 所有にする (vfat/exfat は uid= で writer になる)
+		chown "$WRITER_UID:$WRITER_GID" "$MOUNT_POINT" 2>/dev/null || true
+		echo "$dev" > "$STATE_FILE"
+		sync
+		log "mounted $dev ($fs${label:+, label=$label}) on $MOUNT_POINT"
+	else
+		log "mount failed: $dev ($fs)"
+	fi
+}
+
+handle_remove() {
+	dev=$1
+	cur=$(cat "$STATE_FILE" 2>/dev/null || true)
+	[ -n "$cur" ] || return 0
+	case "$cur" in
+		"$dev"|"$dev"p*|"$dev"[0-9]*) ;;
+		*)
+			case "$dev" in
+				"$cur"*) ;;
+				*) return 0 ;;
+			esac
+			;;
+	esac
+	umount "$MOUNT_POINT" 2>>"$LOG" || { sleep 0.5; umount "$MOUNT_POINT" 2>>"$LOG" || umount -l "$MOUNT_POINT" 2>>"$LOG" || true; }
+	rm -f "$STATE_FILE"
+	sync
+	log "unmounted $cur from $MOUNT_POINT"
+}
+
+finish_event() {
+	[ -n "${EV_ACTION:-}" ] && [ -n "${EV_DEVNAME:-}" ] || return 0
+	case "$EV_ACTION" in
+		add|change)
+			handle_add "/dev/$EV_DEVNAME" "${EV_FSTYPE:-}" ;;
+		remove)
+			handle_remove "/dev/$EV_DEVNAME" ;;
+	esac
+}
+
+reset_event() {
+	EV_ACTION=
+	EV_DEVNAME=
+	EV_FSTYPE=
+}
+
+scan_existing() {
+	for sys in /sys/class/block/*; do
+		[ -e "$sys" ] || continue
+		dev=/dev/${sys##*/}
+		[ -b "$dev" ] && handle_add "$dev" ""
+	done
+}
+
+monitor_events() {
+	udevadm monitor --udev --property --subsystem-match=block 2>>"$LOG" | (
+		reset_event
+		while IFS= read -r line; do
+			case "$line" in
+				"UDEV ["*|"KERNEL ["*)
+					finish_event
+					reset_event
+					;;
+				ACTION=*) EV_ACTION=${line#*=} ;;
+				DEVNAME=*) EV_DEVNAME=${line#*=} ;;
+				ID_FS_TYPE=*) EV_FSTYPE=${line#*=} ;;
+				"") finish_event; reset_event ;;
+			esac
+		done
+		finish_event
+	)
+}
+
+log "daemon started (user=$WRITER_USER uid=$WRITER_UID gid=$WRITER_GID)"
+mkdir -p "$MOUNT_POINT"
+while :; do
+	scan_existing
+	monitor_events
+	log "udevadm monitor exited; restarting"
+	sleep 2
+done

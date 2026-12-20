@@ -19,7 +19,8 @@ jobs:
       - name: Shell syntax check
         run: |
           set -euo pipefail
-          for f in setup-pomeranian.sh install-leafpad.sh vm/build-image.sh vm/build-in-chroot.sh vm/run-vm.sh; do
+          for f in setup-pomeranian.sh install-leafpad.sh files/pomera-sd-daemon files/pomera-sd.init \
+            vm/build-image.sh vm/build-in-chroot.sh vm/run-vm.sh; do
             sh -n "$f"
           done
 
@@ -30,7 +31,8 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y shellcheck
           fi
-          shellcheck -x setup-pomeranian.sh install-leafpad.sh vm/build-image.sh vm/build-in-chroot.sh vm/run-vm.sh
+          shellcheck -x setup-pomeranian.sh install-leafpad.sh files/pomera-sd-daemon files/pomera-sd.init \
+            vm/build-image.sh vm/build-in-chroot.sh vm/run-vm.sh
 
       - name: Python syntax check
         run: python3 -m py_compile vm/vm-test.py
@@ -84,7 +86,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ steps.accel.outputs.accel }}" = "kvm" ]; then
-            python3 vm/vm-test.py --workdir "$WORK" --accel kvm --vga std --boot-wait 20
+            python3 vm/vm-test.py --workdir "$WORK" --accel kvm --vga std --boot-wait 25
           else
             python3 vm/vm-test.py --workdir "$WORK" --accel tcg --vga std --boot-wait 420 --key-delay 0.8 --settle 3
           fi

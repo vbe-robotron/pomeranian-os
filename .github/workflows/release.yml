@@ -32,6 +32,17 @@ jobs:
             -v "$GITHUB_WORKSPACE":/kit:ro \
             alpine:3.25 sh /kit/vm/build-image.sh 2>&1 | tee "$WORK/build-image.log"
 
+      - name: Fetch fcitx5-mozc APK (Alpine edge/testing, SHA-256 pinned)
+        run: |
+          set -euo pipefail
+          MOZC_VER="3.35.6354.102.20261214-r0"
+          MOZC_FILE="fcitx5-mozc-${MOZC_VER}.apk"
+          MOZC_SHA256="05849b06fc77441fde8d6fead924a9b8a6fac3022fa9c8f234914bea38f2236f"
+          mkdir -p "$RUNNER_TEMP/mozc"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/mozc/$MOZC_FILE" \
+            "https://dl-cdn.alpinelinux.org/alpine/edge/testing/x86_64/$MOZC_FILE"
+          echo "$MOZC_SHA256  $RUNNER_TEMP/mozc/$MOZC_FILE" | sha256sum -c -
+
       - name: Package release assets
         run: |
           set -euo pipefail
@@ -43,11 +54,12 @@ jobs:
           OUT="$RUNNER_TEMP/release"
           mkdir -p "$OUT"
           zstd -T0 -10 -q -f -o "$OUT/pomeranian-os-${TAG}-x86_64.img.zst" "$WORK/disk.raw"
-          gzip -9 -c "$WORK/vmlinuz-virt" > "$OUT/pomeranian-os-${TAG}-x86_64-vmlinuz-virt.gz"
-          gzip -9 -c "$WORK/initramfs-virt" > "$OUT/pomeranian-os-${TAG}-x86_64-initramfs-virt.gz"
+          gzip -9 -c "$WORK/vmlinuz" > "$OUT/pomeranian-os-${TAG}-x86_64-vmlinuz.gz"
+          gzip -9 -c "$WORK/initramfs" > "$OUT/pomeranian-os-${TAG}-x86_64-initramfs.gz"
+          cp "$RUNNER_TEMP"/mozc/fcitx5-mozc-*.apk "$OUT/"
           cp vm/run-vm.sh "$OUT/pomeranian-os-run-vm.sh"
           cp README.md "$OUT/README.md"
-          (cd "$OUT" && sha256sum pomeranian-os-* README.md > SHA256SUMS)
+          (cd "$OUT" && sha256sum pomeranian-os-* fcitx5-mozc-*.apk README.md > SHA256SUMS)
           ls -lh "$OUT"
 
       - name: Publish GitHub Release
