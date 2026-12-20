@@ -1,0 +1,36 @@
+#!/sbin/openrc-run
+# shellcheck shell=sh disable=SC2034
+# ポメラニアンOS: 永続データ用パーティション (LABEL=POMERA_DATA) を /home にマウントする。
+# インストール済みシステムではルートが読み取り専用 squashfs + tmpfs オーバーレイなので、
+# 書き込んだファイルを残す場所はこの /home と外部 SD カードだけになる。
+# ライブ起動などでパーティションが無い場合は何もしない (/home はオーバーレイ上の一時領域)。
+description="Pomeranian OS persistent home (LABEL=POMERA_DATA on /home)"
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+depend() {
+	after localmount
+	before pomera-sd
+}
+
+start() {
+	dev=$(blkid -L POMERA_DATA 2>/dev/null || true)
+	if [ -z "$dev" ]; then
+		einfo "POMERA_DATA partition not found; using overlay /home"
+		return 0
+	fi
+	if awk '$2 == "/home" { found = 1 } END { exit !found }' /proc/mounts; then
+		return 0
+	fi
+	ebegin "Mounting $dev on /home"
+	mount -t ext4 -o rw,noatime "$dev" /home
+	eend $?
+}
+
+stop() {
+	if awk '$2 == "/home" && $1 ~ /^\/dev\// { found = 1 } END { exit !found }' /proc/mounts; then
+		sync
+		umount /home 2>/dev/null || umount -l /home 2>/dev/null || true
+	fi
+}

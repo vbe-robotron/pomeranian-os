@@ -19,8 +19,9 @@ jobs:
       - name: Shell syntax check
         run: |
           set -euo pipefail
-          for f in setup-pomeranian.sh install-leafpad.sh files/pomera-sd-daemon files/pomera-sd.init \
-            vm/build-image.sh vm/build-in-chroot.sh vm/run-vm.sh; do
+          for f in setup-pomeranian.sh install-leafpad.sh \
+            files/pomera-sd-daemon files/pomera-sd.init files/pomera-data.init files/pomeranian-install \
+            vm/build-image.sh vm/build-in-chroot.sh vm/build-iso.sh vm/live-init.sh vm/run-vm.sh; do
             sh -n "$f"
           done
 
@@ -31,15 +32,16 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y shellcheck
           fi
-          shellcheck -x setup-pomeranian.sh install-leafpad.sh files/pomera-sd-daemon files/pomera-sd.init \
-            vm/build-image.sh vm/build-in-chroot.sh vm/run-vm.sh
+          shellcheck -x setup-pomeranian.sh install-leafpad.sh \
+            files/pomera-sd-daemon files/pomera-sd.init files/pomera-data.init files/pomeranian-install \
+            vm/build-image.sh vm/build-in-chroot.sh vm/build-iso.sh vm/live-init.sh vm/run-vm.sh
 
       - name: Python syntax check
-        run: python3 -m py_compile vm/vm-test.py
+        run: python3 -m py_compile vm/vm-test.py vm/iso-test.py
 
   qemu-boot-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 
@@ -82,13 +84,38 @@ jobs:
             -v "$GITHUB_WORKSPACE":/kit:ro \
             alpine:3.25 sh /kit/vm/build-image.sh 2>&1 | tee "$WORK/build-image.log"
 
-      - name: Boot in QEMU and test autologin / Xorg / Leafpad / Mozc / SD card save / ACPI poweroff
+      - name: Build installer ISO
+        run: |
+          set -euo pipefail
+          docker run --rm --privileged \
+            -v "$WORK":/work \
+            -v "$GITHUB_WORKSPACE":/kit:ro \
+            alpine:3.25 sh /kit/vm/build-iso.sh 2>&1 | tee "$WORK/build-iso.log"
+
+      - name: Boot disk image in QEMU and test autologin / Xorg / Leafpad / Mozc / SD card save / ACPI poweroff
         run: |
           set -euo pipefail
           if [ "${{ steps.accel.outputs.accel }}" = "kvm" ]; then
             python3 vm/vm-test.py --workdir "$WORK" --accel kvm --vga std --boot-wait 25
           else
             python3 vm/vm-test.py --workdir "$WORK" --accel tcg --vga std --boot-wait 420 --key-delay 0.8 --settle 3
+          fi
+
+      - name: Free disk space before ISO install test
+        run: |
+          set -euo pipefail
+          df -h /
+          rm -rf "$WORK/rootfs" "$WORK/iso-stage" "$WORK/initramfs-live-tree" \
+            "$WORK/disk.raw" "$WORK/root.squashfs" "$WORK/artifacts/test-disk.raw"
+          df -h /
+
+      - name: Install from ISO to disk and boot installed read-only system (QEMU)
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.accel.outputs.accel }}" = "kvm" ]; then
+            python3 vm/iso-test.py --workdir "$WORK" --accel kvm --boot-wait 20 --install-timeout 240
+          else
+            python3 vm/iso-test.py --workdir "$WORK" --accel tcg --boot-wait 90 --install-timeout 1500
           fi
 
       - name: Upload QEMU screenshots and logs
@@ -102,6 +129,12 @@ jobs:
             ${{ runner.temp }}/pomeranian-vm/artifacts/qmp-transcript.log
             ${{ runner.temp }}/pomeranian-vm/artifacts/qemu.log
             ${{ runner.temp }}/pomeranian-vm/artifacts/verify-*.ppm
+            ${{ runner.temp }}/pomeranian-vm/artifacts/install-serial.log
+            ${{ runner.temp }}/pomeranian-vm/artifacts/installed-serial-*.log
+            ${{ runner.temp }}/pomeranian-vm/artifacts/iso-install-qemu.log
+            ${{ runner.temp }}/pomeranian-vm/artifacts/installed-qemu-*.log
             ${{ runner.temp }}/pomeranian-vm/build-image.log
+            ${{ runner.temp }}/pomeranian-vm/build-iso.log
+            ${{ runner.temp }}/pomeranian-vm/xorriso.log
           if-no-files-found: warn
           retention-days: 14

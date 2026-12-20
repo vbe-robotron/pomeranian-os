@@ -1,0 +1,285 @@
+#!/bin/sh
+# Pomeranian OS installer (run as root)
+#
+# Installs onto a whole disk using three partitions:
+#   1) boot (ext4, 256MiB, extlinux BIOS boot)
+#   2) root (the read-only squashfs image written raw; booted as overlay lower + tmpfs upper)
+#   3) data (ext4; mounted at /home on the installed system)
+#
+# Usage:
+#   pomeranian-install                  interactive mode (dialog TUI, ASCII text only)
+#   pomeranian-install --auto [--disk /dev/vda]
+#                                       unattended mode (used by live ISO pomeranian.mode=install-auto)
+set -u
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+LIVE_MEDIA_DIR=/var/live-media
+ROOT_IMG="$LIVE_MEDIA_DIR/live/root.squashfs"
+KERNEL_IMG="$LIVE_MEDIA_DIR/boot/vmlinuz"
+INITRD_IMG="$LIVE_MEDIA_DIR/boot/initramfs"
+LIVE_MEDIUM_FILE=/etc/pomeranian-live-medium
+LOG=/tmp/pomeranian-install.log
+SYSLINUX_DIR=/usr/share/syslinux
+MNT_BOOT=/mnt/pomeranian-boot
+MNT_DATA=/mnt/pomeranian-data
+
+AUTO=0
+TARGET=""
+
+usage() {
+	cat <<'EOF'
+usage: pomeranian-install [--auto] [--disk DEVICE]
+
+  --auto         install without interaction (needs exactly one candidate disk)
+  --disk DEVICE  target disk (e.g. /dev/vda /dev/sda /dev/nvme0n1)
+EOF
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--auto) AUTO=1 ;;
+		--disk)
+			shift
+			TARGET=${1:-}
+			[ -n "$TARGET" ] || { usage >&2; exit 2; }
+			;;
+		-h|--help) usage; exit 0 ;;
+		*) usage >&2; exit 2 ;;
+	esac
+	shift
+done
+
+say() {
+	printf '%s\n' "$*" >> "$LOG" 2>/dev/null || true
+	# In unattended mode nobody is looking at the console; log to the kernel log (also goes to serial)
+	printf 'pomeranian-install: %s\n' "$*" > /dev/kmsg 2>/dev/null || true
+	if [ "$AUTO" = 0 ]; then
+		printf '%s\n' "$*"
+	fi
+}
+
+die() {
+	say "ERROR: $*"
+	if [ "$AUTO" = 1 ]; then
+		sync
+		poweroff 2>/dev/null || true
+		sleep 2
+	elif command -v dialog >/dev/null 2>&1; then
+		dialog --title "Pomeranian OS Installer" --msgbox "ERROR: $*" 10 70 || true
+		clear >/dev/null 2>&1 || true
+	fi
+	exit 1
+}
+
+[ "$(id -u)" -eq 0 ] || { echo "pomeranian-install must be run as root" >&2; exit 1; }
+
+if [ "$AUTO" = 0 ]; then
+	# keep kernel messages (e.g. floppy errors) from overlapping the dialog TUI
+	dmesg -n 1 2>/dev/null || true
+fi
+
+if [ ! -f "$ROOT_IMG" ] || [ ! -f "$KERNEL_IMG" ] || [ ! -f "$INITRD_IMG" ]; then
+	die "live files not found in $LIVE_MEDIA_DIR (run this from the Pomeranian OS live ISO)"
+fi
+
+# List install candidate disks as "name|size_MiB|model"
+list_disks() {
+	live=$(cat "$LIVE_MEDIUM_FILE" 2>/dev/null || true)
+	live_disk=""
+	[ -n "$live" ] && live_disk=$(basename "$live")
+	for d in /sys/block/*; do
+		name=${d##*/}
+		case "$name" in
+			loop*|ram*|zram*|sr*|fd*|dm-*|md*|nbd*|mtdblock*) continue ;;
+			mmcblk*boot*|mmcblk*rpmb*) continue ;;
+		esac
+		[ -b "/dev/$name" ] || continue
+		[ "$name" = "$live_disk" ] && continue
+		sectors=$(cat "$d/size" 2>/dev/null || echo 0)
+		[ "$sectors" -gt 0 ] || continue
+		mb=$(( sectors / 2048 ))
+		[ "$mb" -ge 1024 ] || continue
+		model=$(tr -d '\n' < "$d/device/model" 2>/dev/null | sed 's/  */ /g') || model=""
+		printf '%s|%s|%s\n' "$name" "$mb" "$model"
+	done
+}
+
+part_dev() {
+	# part_dev DISK INDEX
+	case "$1" in
+		*[0-9]) printf '%sp%s\n' "$1" "$2" ;;
+		*) printf '%s%s\n' "$1" "$2" ;;
+	esac
+}
+
+is_live_medium() {
+	live=$(cat "$LIVE_MEDIUM_FILE" 2>/dev/null || true)
+	[ -n "$live" ] && [ "$1" = "$live" ]
+}
+
+disk_in_use() {
+	# returns 0 if the disk (or any of its partitions) is mounted or used as swap
+	if awk -v d="$1" '$1 ~ ("^" d "([0-9]+|p[0-9]+)?$") { found = 1 } END { exit !found }' /proc/mounts; then
+		return 0
+	fi
+	if grep -q "^$1" /proc/swaps 2>/dev/null; then
+		return 0
+	fi
+	return 1
+}
+
+choose_disk_interactive() {
+	while :; do
+		set --
+		while IFS='|' read -r name mb model; do
+			set -- "$@" "/dev/$name" "${mb} MiB  ${model}"
+		done <<EOF
+$(list_disks)
+EOF
+		if [ $# -eq 0 ]; then
+			dialog --title "Pomeranian OS Installer" \
+				--msgbox "No installable disk found.\n(A disk of at least 1 GiB is required.)" 9 66
+			return 1
+		fi
+		choice=$(dialog --stdout --title "Pomeranian OS Installer" \
+			--menu "Select the disk to install Pomeranian OS.\nALL DATA on the selected disk will be erased." \
+			18 76 8 "$@") || return 2
+		if dialog --title "Confirm" --defaultno \
+			--yesno "Install Pomeranian OS to $choice ?\n\nALL DATA on this disk will be erased.\n(3 partitions: boot 256MiB ext4 / root squashfs / data ext4)" 12 74; then
+			TARGET=$choice
+			return 0
+		fi
+	done
+}
+
+choose_disk_auto() {
+	if [ -n "$TARGET" ]; then
+		[ -b "$TARGET" ] || die "disk not found: $TARGET"
+		is_live_medium "$TARGET" && die "cannot install to the live medium: $TARGET"
+		return 0
+	fi
+	count=0
+	only=""
+	while IFS='|' read -r name mb model; do
+		count=$((count + 1))
+		only=/dev/$name
+	done <<EOF
+$(list_disks)
+EOF
+	[ "$count" -eq 1 ] || die "auto install needs exactly one candidate disk (found $count). Use --disk."
+	TARGET=$only
+}
+
+do_install() {
+	ROOT_BYTES=$(wc -c < "$ROOT_IMG")
+	ROOT_MB=$(( (ROOT_BYTES + 1048575) / 1048576 + 8 ))
+	DISK_BYTES=$(lsblk -bndo SIZE "$TARGET" 2>/dev/null | head -n 1)
+	[ -n "$DISK_BYTES" ] || die "cannot read disk size: $TARGET"
+	DISK_MB=$(( DISK_BYTES / 1048576 ))
+	NEED_MB=$(( 256 + ROOT_MB + 128 + 2 ))
+	if [ "$DISK_MB" -lt "$NEED_MB" ]; then
+		die "disk too small (need ${NEED_MB}MiB, disk is ${DISK_MB}MiB)"
+	fi
+	is_live_medium "$TARGET" && die "cannot install to the live medium: $TARGET"
+	disk_in_use "$TARGET" && die "$TARGET (or one of its partitions) is in use"
+
+	say "target disk: $TARGET (${DISK_MB} MiB)"
+	DATA_START=$(( 257 + ROOT_MB ))
+	say "creating partitions (boot=256MiB, root=${ROOT_MB}MiB, data=${DATA_START}MiB..end)"
+	if ! sfdisk --wipe always --wipe-partitions always "$TARGET" >/dev/null 2>>"$LOG" <<EOF
+label: dos
+start=1MiB, size=256MiB, type=83, bootable
+start=257MiB, size=${ROOT_MB}MiB, type=83
+start=${DATA_START}MiB, type=83
+EOF
+	then
+		die "sfdisk failed to create partitions (see $LOG)"
+	fi
+
+	BOOT_PART=$(part_dev "$TARGET" 1)
+	ROOT_PART=$(part_dev "$TARGET" 2)
+	DATA_PART=$(part_dev "$TARGET" 3)
+
+	udevadm settle 2>/dev/null || true
+	i=0
+	while [ "$i" -lt 40 ]; do
+		if [ -b "$BOOT_PART" ] && [ -b "$ROOT_PART" ] && [ -b "$DATA_PART" ]; then
+			break
+		fi
+		sleep 0.25
+		i=$((i + 1))
+	done
+	if [ ! -b "$BOOT_PART" ] || [ ! -b "$ROOT_PART" ] || [ ! -b "$DATA_PART" ]; then
+		die "partition devices did not appear: $BOOT_PART $ROOT_PART $DATA_PART"
+	fi
+	sleep 0.5
+
+	say "formatting boot partition as ext4 ($BOOT_PART)"
+	mkfs.ext4 -q -F -L POMERA_BOOT "$BOOT_PART" >/dev/null 2>&1 || die "mkfs.ext4 (boot) failed"
+	say "formatting data partition as ext4 ($DATA_PART)"
+	mkfs.ext4 -q -F -L POMERA_DATA "$DATA_PART" >/dev/null 2>&1 || die "mkfs.ext4 (data) failed"
+	say "writing read-only root filesystem (squashfs) to $ROOT_PART"
+	dd if="$ROOT_IMG" of="$ROOT_PART" bs=4M conv=fsync 2>/dev/null || die "writing root.squashfs failed"
+
+	mkdir -p "$MNT_BOOT" "$MNT_DATA"
+	mount -t ext4 "$BOOT_PART" "$MNT_BOOT" || die "cannot mount boot partition"
+	if ! mount -t ext4 "$DATA_PART" "$MNT_DATA"; then
+		umount "$MNT_BOOT" 2>/dev/null || true
+		die "cannot mount data partition"
+	fi
+
+	say "installing bootloader (extlinux) and kernel"
+	cp "$KERNEL_IMG" "$MNT_BOOT/vmlinuz" || die "copying kernel failed"
+	cp "$INITRD_IMG" "$MNT_BOOT/initramfs" || die "copying initramfs failed"
+	cat > "$MNT_BOOT/extlinux.conf" <<'EOF'
+DEFAULT pomeranian
+PROMPT 0
+TIMEOUT 30
+
+LABEL pomeranian
+  LINUX /vmlinuz
+  INITRD /initramfs
+  APPEND pomeranian.root=installed console=tty0 console=ttyS0,115200
+EOF
+	extlinux --install "$MNT_BOOT" >/dev/null 2>&1 || die "extlinux --install failed"
+	dd if="$SYSLINUX_DIR/mbr.bin" of="$TARGET" bs=440 count=1 conv=notrunc 2>/dev/null || die "writing MBR boot code failed"
+
+	# marker used by the installed initramfs to find the data partition
+	printf 'pomeranian-data\n' > "$MNT_DATA/.pomeranian-data" || die "cannot write to data partition"
+
+	WRITER_USER=$(awk -F: '$3 >= 1000 && $3 < 65534 { print $1; exit }' /etc/passwd)
+	[ -n "$WRITER_USER" ] || WRITER_USER=writer
+	if [ -d "/home/$WRITER_USER" ]; then
+		say "copying home directory (/home/$WRITER_USER) to the data partition"
+		mkdir -p "$MNT_DATA/$WRITER_USER"
+		cp -a "/home/$WRITER_USER/." "$MNT_DATA/$WRITER_USER/" || die "copying home directory failed"
+	fi
+
+	sync
+	umount "$MNT_BOOT" || die "unmounting boot partition failed"
+	umount "$MNT_DATA" || die "unmounting data partition failed"
+	sync
+	say "install complete (boot=$BOOT_PART extlinux, root=$ROOT_PART squashfs ro, data=$DATA_PART ext4)"
+}
+
+if [ "$AUTO" = 1 ]; then
+	choose_disk_auto
+	do_install
+	say "auto install finished; powering off"
+	sync
+	poweroff 2>/dev/null || true
+	sleep 3
+	exit 0
+fi
+
+choose_disk_interactive
+rc=$?
+[ "$rc" -eq 0 ] || { clear >/dev/null 2>&1 || true; exit 0; }
+clear >/dev/null 2>&1 || true
+do_install
+if dialog --title "Pomeranian OS Installer" --yesno "Installation complete.\nReboot now?\n(Remove the installation medium before rebooting.)" 10 70; then
+	reboot
+fi
+clear >/dev/null 2>&1 || true
+exit 0

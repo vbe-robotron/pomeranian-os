@@ -213,9 +213,8 @@ def main():
         q.shot("01-booted.png")
         ppm["01"] = grab_ppm(q, "verify-01.ppm")
 
-        print("==> Ctrl+Space で Mozc を有効化 → 'nihongo' と入力")
-        q.hmp("sendkey ctrl-spc")
-        pause(1.0)
+        # ActiveByDefault=True なので、起動直後から Mozc が有効 (トリガーキー不要)
+        print("==> そのまま 'nihongo' と入力 (Mozc が既定で有効)")
         type_text(q, "nihongo", args.key_delay)
         pause(1.0)
         q.shot("02-mozc-preedit.png")
@@ -240,9 +239,9 @@ def main():
         q.shot("05-after-japanese.png")
         ppm["05"] = grab_ppm(q, "verify-05.ppm")
 
-        print("==> Ctrl+Space で英数に戻して 'pomera' と入力")
-        q.hmp("sendkey ctrl-spc")
-        pause(0.8)
+        print("==> Ctrl+Alt+Space で英数に戻して 'pomera' と入力")
+        q.hmp("sendkey ctrl-alt-spc")
+        pause(1.0)
         type_text(q, "pomera", args.key_delay)
         pause(1.0)
         q.shot("06-after-english.png")
@@ -250,13 +249,13 @@ def main():
 
         print("==> スクリーンショットの自動検証 (PPM のピクセル比較)")
         w, h, _ = ppm["01"]
-        tray_box = (int(w * 0.86), int(h * 0.965), int(w * 0.915), h)   # IME インジケータ (en → Mozc の「あ」)。時計は含めない
+        tray_box = (int(w * 0.86), int(h * 0.965), int(w * 0.915), h)   # IME インジケータ (Mozc の「あ」→ en)。時計は含めない
         text_box = (0, int(h * 0.05), int(w * 0.4), int(h * 0.12))      # エディタ上部の本文領域
         checks = [
-            ("IME インジケータが en → Mozc (あ) に変化 (01 vs 02)", "01", "02", tray_box),
+            ("IME 切替 (Ctrl+Alt+Space) で Mozc (あ) → en に変化 (01 vs 06)", "01", "06", tray_box),
+            ("ローマ字入力で未確定文字列が表示された (01 vs 02)", "01", "02", text_box),
             ("未確定文字列 → 変換候補で表示が変化 (02 vs 03)", "02", "03", text_box),
             ("変換候補 → 確定で表示が変化 (03 vs 05)", "03", "05", text_box),
-            ("本文に文字が入力された (01 vs 05)", "01", "05", text_box),
             ("英数に戻して pomera が追記された (05 vs 06)", "05", "06", text_box),
         ]
         verify_ok = True
@@ -274,6 +273,9 @@ def main():
         q.hmp("sendkey ctrl-s")
         pause(1.5)
         q.shot("07-save-dialog.png")
+        # 新しいダイアログの入力欄は ActiveByDefault で Mozc が有効なので、半角パスを打つ前に英数へ切り替える
+        q.hmp("sendkey ctrl-alt-spc")
+        pause(0.8)
         q.hmp("sendkey ctrl-l")
         pause(0.8)
         type_text(q, "/media/sd/note.txt", args.key_delay)

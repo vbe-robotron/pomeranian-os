@@ -32,6 +32,14 @@ jobs:
             -v "$GITHUB_WORKSPACE":/kit:ro \
             alpine:3.25 sh /kit/vm/build-image.sh 2>&1 | tee "$WORK/build-image.log"
 
+      - name: Build installer ISO
+        run: |
+          set -euo pipefail
+          docker run --rm --privileged \
+            -v "$WORK":/work \
+            -v "$GITHUB_WORKSPACE":/kit:ro \
+            alpine:3.25 sh /kit/vm/build-iso.sh 2>&1 | tee "$WORK/build-iso.log"
+
       - name: Fetch fcitx5-mozc APK (Alpine edge/testing, SHA-256 pinned)
         run: |
           set -euo pipefail
@@ -53,6 +61,7 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           OUT="$RUNNER_TEMP/release"
           mkdir -p "$OUT"
+          cp "$WORK/pomeranian-os.iso" "$OUT/pomeranian-os-${TAG}-x86_64.iso"
           zstd -T0 -10 -q -f -o "$OUT/pomeranian-os-${TAG}-x86_64.img.zst" "$WORK/disk.raw"
           gzip -9 -c "$WORK/vmlinuz" > "$OUT/pomeranian-os-${TAG}-x86_64-vmlinuz.gz"
           gzip -9 -c "$WORK/initramfs" > "$OUT/pomeranian-os-${TAG}-x86_64-initramfs.gz"

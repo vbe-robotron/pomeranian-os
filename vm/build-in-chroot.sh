@@ -15,6 +15,21 @@ apk add linux-lts
 echo "==> ポメラニアンOS セットアップ (-c -l: chroot 用モード + Leafpad)"
 sh /root/pomeranian-os/setup-pomeranian.sh -c -l
 
+# ライブ/インストール済み兼用のカスタム initramfs に必要な機能だけを入れて作り直す。
+# (既定の kms・keymap・raid は不要なドライバを大量に含み、extlinux が BIOS で読み込むのに
+#  時間がかかるため外す。squashfs は読み取り専用ルート用に追加する)
+# chroot 内の uname -r はホストカーネルなので、カーネルバージョンは /lib/modules から取って渡す。
+echo "==> mkinitfs の機能を絞って initramfs を再生成 (ata base cdrom ext4 mmc nvme scsi usb virtio squashfs)"
+sed -i 's/^features=.*/features="ata base cdrom ext4 mmc nvme scsi usb virtio squashfs"/' /etc/mkinitfs/mkinitfs.conf
+KVER=""
+for d in /lib/modules/*; do
+	[ -d "$d" ] || continue
+	KVER=${d##*/}
+	break
+done
+[ -n "$KVER" ] || { echo "ERROR: /lib/modules にカーネルモジュールがありません" >&2; exit 1; }
+mkinitfs "$KVER"
+
 echo "==> udev の init スクリプトを登録 (setup-devd udev 相当)"
 rc-update del mdev sysinit 2>/dev/null || true
 rc-update del hwdrivers sysinit 2>/dev/null || true
@@ -35,9 +50,13 @@ echo "--- /etc/mkinitfs/mkinitfs.conf"
 cat /etc/mkinitfs/mkinitfs.conf 2>/dev/null || echo "(none)"
 echo "--- /boot"
 ls -la /boot
-echo "--- SD / Mozc 関連ファイル"
+echo "--- /etc/mkinitfs/mkinitfs.conf (squashfs 追加後)"
+cat /etc/mkinitfs/mkinitfs.conf
+echo "--- SD / Mozc / インストーラー関連ファイル"
 ls -l /usr/local/sbin/pomera-sd-daemon /etc/init.d/pomera-sd \
-	/usr/lib/fcitx5/fcitx5-mozc.so /usr/share/fcitx5/inputmethod/mozc.conf 2>&1 || true
+	/usr/lib/fcitx5/fcitx5-mozc.so /usr/share/fcitx5/inputmethod/mozc.conf \
+	/usr/local/sbin/pomeranian-install /usr/local/bin/pomeranian-install \
+	/etc/init.d/pomera-data /usr/share/syslinux/isolinux.bin /usr/share/syslinux/mbr.bin 2>&1 || true
 echo "--- mmc / sdhci / virtio-blk モジュール"
 find /lib/modules -name 'sdhci-pci*' -o -name 'mmc_block*' -o -name 'virtio_blk*' 2>/dev/null | head
 echo "--- /etc/inittab tty1"

@@ -112,7 +112,8 @@ apk add \
 	font-ipaex font-dejavu \
 	fcitx5 fcitx5-anthy fcitx5-gtk3 \
 	dbus-x11 agetty \
-	acpid tzdata blkid
+	acpid tzdata blkid \
+	e2fsprogs syslinux sfdisk lsblk dialog doas
 install_mozc
 
 # ---------------------------------------------------------------- user
@@ -148,6 +149,30 @@ chmod 755 /etc/init.d/pomera-sd
 chown "$WRITER_USER:$WRITER_USER" /media/sd
 chmod 775 /media/sd
 
+# ---------------------------------------------------------------- installer / persistent home
+log "インストーラーと永続データ用サービス (pomera-data) をインストール"
+mkdir -p /usr/local/bin /usr/local/sbin
+cp "$SCRIPT_DIR/files/pomeranian-install" /usr/local/sbin/pomeranian-install
+chmod 755 /usr/local/sbin/pomeranian-install
+# writer が doas 経由でインストーラーを起動できるようにする (ライブ ISO のインストールモードで使う)
+cat > /usr/local/bin/pomeranian-install <<'EOF'
+#!/bin/sh
+if [ "$(id -u)" -eq 0 ]; then
+	exec /usr/local/sbin/pomeranian-install "$@"
+fi
+exec doas /usr/local/sbin/pomeranian-install "$@"
+EOF
+chmod 755 /usr/local/bin/pomeranian-install
+cat > /etc/doas.conf <<EOF
+permit nopass $WRITER_USER as root cmd /usr/local/sbin/pomeranian-install
+EOF
+chmod 644 /etc/doas.conf
+cp "$SCRIPT_DIR/files/pomera-data.init" /etc/init.d/pomera-data
+chmod 755 /etc/init.d/pomera-data
+# インストール済みシステム用 initramfs がルートパーティションを見つけるためのマーカー
+printf 'pomeranian-root\n' > /.pomeranian-root
+chmod 644 /.pomeranian-root
+
 # ---------------------------------------------------------------- leafpad (optional)
 if [ "$WITH_LEAFPAD" = 1 ]; then
 	log "Leafpad をビルドしてインストール"
@@ -155,14 +180,19 @@ if [ "$WITH_LEAFPAD" = 1 ]; then
 fi
 
 # ---------------------------------------------------------------- services
-log "サービスを登録 (dbus / acpid / pomera-sd)"
+log "サービスを登録 (hostname / dbus / acpid / pomera-sd / pomera-data)"
+# ホスト名を設定しておく (未設定の "(none)" だと startx 内の xauth が固まることがある)
+printf 'pomeranian\n' > /etc/hostname
+rc-update add hostname boot >/dev/null 2>&1 || true
 rc-update add dbus default >/dev/null 2>&1 || true
 rc-update add acpid default >/dev/null 2>&1 || true
 rc-update add pomera-sd default >/dev/null 2>&1 || true
+rc-update add pomera-data default >/dev/null 2>&1 || true
 if [ "$CONTAINER_TEST" = 0 ]; then
 	rc-service dbus start >/dev/null 2>&1 || true
 	rc-service acpid start >/dev/null 2>&1 || true
 	rc-service pomera-sd start >/dev/null 2>&1 || true
+	rc-service pomera-data start >/dev/null 2>&1 || true
 fi
 
 # ---------------------------------------------------------------- tty1 autologin
@@ -176,6 +206,10 @@ else
 	echo "$INITTAB_LINE" >> /etc/inittab
 fi
 grep -qF "$INITTAB_LINE" /etc/inittab || die "/etc/inittab の更新に失敗しました"
+# シリアルコンソール (ttyS0) にもログイン画面を出す (ヘッドレス機や検証用)
+if ! grep -q '^ttyS0::respawn:' /etc/inittab; then
+	echo 'ttyS0::respawn:/sbin/getty -L 115200 ttyS0 vt100' >> /etc/inittab
+fi
 
 # ---------------------------------------------------------------- user configs
 log "$HOME_DIR に設定を書き込む"
@@ -211,7 +245,15 @@ EOF
 chmod 755 "$HOME_DIR/.xinitrc"
 
 # 自動ログイン後のシェルから startx を起動 (X が終了したらログアウトし、init が再起動する)
+# ライブ ISO のインストールメニューで起動した場合は startx の代わりにインストーラーを起動する
 cat > "$HOME_DIR/.profile" <<'EOF'
+# Pomeranian OS: ライブ ISO のインストーラーモード (カーネルコマンドラインで指定)
+CMDLINE=" $(cat /proc/cmdline 2>/dev/null || true) "
+case "$CMDLINE" in
+	*" pomeranian.mode=install-auto "*) exec /usr/local/bin/pomeranian-install --auto ;;
+	*" pomeranian.mode=install "*) exec /usr/local/bin/pomeranian-install ;;
+esac
+
 # Pomeranian OS: tty1 に自動ログインしたら X を起動する
 if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
 	exec startx
@@ -239,6 +281,19 @@ Layout=
 
 [GroupOrder]
 0=Default
+EOF
+
+# fcitx5: 起動直後から Mozc を有効にしておく。QEMU のウィンドウなどで Ctrl+Space が
+# ホスト側の IME に奪われる環境でも、ローマ字を打てばそのまま日本語変換できる。
+# 半角英数に戻すときは Ctrl+Space / Ctrl+Alt+Space / 全角半角キーで切り替える。
+cat > "$HOME_DIR/.config/fcitx5/config" <<'EOF'
+[Behavior]
+ActiveByDefault=True
+
+[Hotkey/TriggerKeys]
+0=Control+space
+1=Zenkaku_Hankaku
+2=Control+Alt+space
 EOF
 
 # SD カードをファイルダイアログのサイドバーに「SDカード」として表示し、ホームからも辿れるようにする
