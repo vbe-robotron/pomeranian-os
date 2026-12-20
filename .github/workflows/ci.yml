@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Shell syntax check
+        run: |
+          set -euo pipefail
+          for f in setup-pomeranian.sh install-leafpad.sh vm/build-image.sh vm/build-in-chroot.sh vm/run-vm.sh; do
+            sh -n "$f"
+          done
+
+      - name: ShellCheck
+        run: |
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          fi
+          shellcheck -x setup-pomeranian.sh install-leafpad.sh vm/build-image.sh vm/build-in-chroot.sh vm/run-vm.sh
+
+      - name: Python syntax check
+        run: python3 -m py_compile vm/vm-test.py
+
+  qemu-boot-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install QEMU
+        run: |
+          set -euo pipefail
+          if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends qemu-system-x86
+          fi
+          qemu-system-x86_64 --version
+
+      - name: Detect KVM acceleration
+        id: accel
+        run: |
+          set -euo pipefail
+          sudo modprobe kvm 2>/dev/null || true
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm || true
+          fi
+          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+            echo "accel=kvm" >> "$GITHUB_OUTPUT"
+            echo "KVM が使えます: $(ls -l /dev/kvm)"
+          else
+            echo "accel=tcg" >> "$GITHUB_OUTPUT"
+            echo "::warning::/dev/kvm が使えないため TCG (ソフトウェアエミュレーション) で実行します"
+          fi
+
+      - name: Build bootable disk image
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/pomeranian-vm"
+          mkdir -p "$WORK"
+          echo "WORK=$WORK" >> "$GITHUB_ENV"
+          df -h /
+          curl -fsSL -o "$WORK/alpine-minirootfs-3.25.1-x86_64.tar.gz" \
+            https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-minirootfs-3.25.1-x86_64.tar.gz
+          docker run --rm --privileged \
+            -v "$WORK":/work \
+            -v "$GITHUB_WORKSPACE":/kit:ro \
+            alpine:3.25 sh /kit/vm/build-image.sh 2>&1 | tee "$WORK/build-image.log"
+
+      - name: Boot in QEMU and test autologin / Xorg / Leafpad / Anthy / ACPI poweroff
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.accel.outputs.accel }}" = "kvm" ]; then
+            python3 vm/vm-test.py --workdir "$WORK" --accel kvm --vga std --boot-wait 20
+          else
+            python3 vm/vm-test.py --workdir "$WORK" --accel tcg --vga std --boot-wait 300 --key-delay 0.8 --settle 3
+          fi
+
+      - name: Upload QEMU screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-boot-artifacts
+          path: |
+            ${{ runner.temp }}/pomeranian-vm/artifacts/*.png
+            ${{ runner.temp }}/pomeranian-vm/artifacts/serial.log
+            ${{ runner.temp }}/pomeranian-vm/artifacts/qmp-transcript.log
+            ${{ runner.temp }}/pomeranian-vm/artifacts/qemu.log
+            ${{ runner.temp }}/pomeranian-vm/artifacts/verify-*.ppm
+            ${{ runner.temp }}/pomeranian-vm/build-image.log
+          if-no-files-found: warn
+          retention-days: 14

@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build bootable disk image
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/pomeranian-vm"
+          mkdir -p "$WORK"
+          echo "WORK=$WORK" >> "$GITHUB_ENV"
+          curl -fsSL -o "$WORK/alpine-minirootfs-3.25.1-x86_64.tar.gz" \
+            https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-minirootfs-3.25.1-x86_64.tar.gz
+          docker run --rm --privileged \
+            -v "$WORK":/work \
+            -v "$GITHUB_WORKSPACE":/kit:ro \
+            alpine:3.25 sh /kit/vm/build-image.sh 2>&1 | tee "$WORK/build-image.log"
+
+      - name: Package release assets
+        run: |
+          set -euo pipefail
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y zstd
+          fi
+          TAG="${GITHUB_REF_NAME}"
+          OUT="$RUNNER_TEMP/release"
+          mkdir -p "$OUT"
+          zstd -T0 -10 -q -f -o "$OUT/pomeranian-os-${TAG}-x86_64.img.zst" "$WORK/disk.raw"
+          gzip -9 -c "$WORK/vmlinuz-virt" > "$OUT/pomeranian-os-${TAG}-x86_64-vmlinuz-virt.gz"
+          gzip -9 -c "$WORK/initramfs-virt" > "$OUT/pomeranian-os-${TAG}-x86_64-initramfs-virt.gz"
+          cp vm/run-vm.sh "$OUT/pomeranian-os-run-vm.sh"
+          cp README.md "$OUT/README.md"
+          (cd "$OUT" && sha256sum pomeranian-os-* README.md > SHA256SUMS)
+          ls -lh "$OUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" "$RUNNER_TEMP"/release/* \
+            --title "ポメラニアンOS ${GITHUB_REF_NAME}" \
+            --generate-notes \
+            --verify-tag

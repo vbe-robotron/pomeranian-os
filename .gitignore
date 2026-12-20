@@ -1,0 +1,18 @@
+# VM images / generated artifacts
+*.raw
+*.qcow2
+*.img
+*.zst
+artifacts/
+vmlinuz-virt
+initramfs-virt
+rootfs/
+build-image.log
+
+# Python
+__pycache__/
+*.pyc
+
+# Editors / OS
+.DS_Store
+*.swp
